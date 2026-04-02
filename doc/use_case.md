@@ -1,23 +1,22 @@
-Here's the **updated Use Case Documentation**, fully aligned with the revised architecture and simplified flow. All changes are structural and behavioral — no algorithmic or language-specific details added.
-
-```
 # Use Case Documentation
 
 **Project:** copypaste2stablediffusion  
-**Version:** 1.1  
-**Last Updated:** April 2, 2026
-```
+**Version:** 1.0  
+**Last Updated:** April 4, 2026
+**Status:** Product Requirements Document (PRD)
 
 ---
 
 ## Table of Contents
 
 1. [Overview](#overview)  
-2. [Core Concepts](#core-concepts)  
-3. [Primary Use Cases](#primary-use-cases)  
-4. [Configuration Constraints](#configuration-constraints)  
-5. [Processing Rules](#processing-rules)  
-6. [Error Handling & Recovery](#error-handling--recovery)
+2. [Integration Modes](#integration-modes)  
+3. [Core Concepts](#core-concepts)  
+4. [External API Mode Use Cases](#external-api-mode-use-cases)  
+5. [Native Plugin Mode Use Cases](#native-plugin-mode-use-cases)  
+6. [Configuration Constraints](#configuration-constraints)  
+7. [Processing Rules](#processing-rules)  
+8. [Error Handling & Recovery](#error-handling--recovery)
 
 ---
 
@@ -28,10 +27,29 @@ Here's the **updated Use Case Documentation**, fully aligned with the revised ar
 1. **Monitors clipboard, files, or URLs** for new images using hash-based deduplication  
 2. **Normalizes inputs** into a unified job record (id, hash, payload, status)  
 3. **Resizes images** to standard resolutions while preserving aspect ratio  
-4. **Optionally enhances** images via Stable Diffusion API integration  
+4. **Optionally enhances** images via Stable Diffusion integration  
 5. **Tracks processing state** to avoid redundant work and support recovery
 
-### System Architecture
+The system processes clipboard images through a pipeline: Ingest → Queue → Route by status → Workers → Output. All outputs are stored in structured folders with hash-based naming, enabling efficient deduplication and reprocessing.
+
+### Integration Modes
+
+This project supports **two integration modes** for Stable Diffusion:
+
+| Mode | Description | Best For |
+|------|-------------|----------|
+| **External API Mode** | Standalone Python process communicating via HTTP REST API | Users without SD installation, or running on different machines |
+| **Native Plugin Mode** | Extension inside SD's interpreter using internal hooks | Direct UI integration, zero latency, full pipeline control |
+
+> 🔗 For detailed integration guides:
+> - External API: [Use Case Documentation - API Mode](./use_case-api-mode.md)
+> - Native Plugin: [Use Case Documentation - Plugin Mode](./use_case-plugin-mode.md)
+
+---
+
+## Integration Modes
+
+### External API Mode Architecture
 
 ```
     ┌────────────────┐      
@@ -84,84 +102,50 @@ Here's the **updated Use Case Documentation**, fully aligned with the revised ar
 on persistent failure → Dead Letter Queue (DLQ)
 ```
 
-### Folder Structure
-
-All output is stored within the `OUTPUT_DIR` directory (default: `clipboard_images/`).
-All output sub-directore are defined with custom variables.
-`OUTPUT_DIR_PRESET`= `OUTPUT_DIR`/.preset/
-`OUTPUT_DIR_CLIPBOARD`= `OUTPUT_DIR`/clipboard/
-`OUTPUT_DIR_PROCESSED`= `OUTPUT_DIR`/processed/
-`OUTPUT_DIR_ENHANCED`= `OUTPUT_DIR`/enhanced/
-
-* If `OUTPUT_DIR` is null or `DRY_RUN` is true, no image should be stored.
-
-#### Directory Layout
+### Native Plugin Mode Architecture
 
 ```
-OUTPUT_DIR/
-├── .preset/            # SD preset configurations (JSON files)
-│   ├── high_quality.json
-│   ├── anime_style.json
-│   └── ...             # One JSON file per preset
-├── clipboard/          # Raw images captured from clipboard
-│   └── {hash}.png      # Input source (new images)
-├── processed/          # After resize processing
-│   ├── {hash}_original.png    # Original image (if enabled)
-│   └── {hash}_processed.png   # Resized/processed image
-└── enhanced/           # After SD enhancement
-    └── {hash}_enhanced_{preset_name}.png
+    ┌──────────────────────┐
+    │  Stable Diffusion    │
+    │   Execution Stack    │
+    ├──────────────────────┤
+    │                      │
+    │  User Action         │
+    │  (Clipboard Paste /  │
+    │   Run Button Click)  │
+    └────────┬─────────────┘
+             ▼
+    ┌──────────────────────┐
+    │  Plugin Entry Point  │
+    │ copypaste2sd.py      │
+    │ - scripts.Script     │
+    │ - pre/ post hooks    │
+    └────────┬─────────────┘
+             ▼
+    ┌──────────────────────┐
+    │   Processing Layer   │
+    │                      │
+    │  • Dedup Store       │
+    │  • Image Utils       │
+    │  • Preset Loader     │
+    └────────┬─────────────┘
+             ▼
+    ┌──────────────────────┐
+    │   SD Pipeline Hook   │
+    │                      │
+    │  • img2img wrapper   │
+    │  • Processed.images  │
+    │  • save_image hook   │
+    └────────┬─────────────┘
+             ▼
+    ┌──────────────────────┐
+    │     Output Layer     │
+    │                      │
+    │ clipboard/           │
+    │ processed/           │
+    │ enhanced/            │
+    └──────────────────────┘
 ```
-
-> All jobs flow linearly:  
-> *Ingest* → *Queue* → *Route by status* → *Workers* → *Output*.  
-> Deduplication happens before queuing.
-
-#### Folder Naming Details
-
-| Folder | Purpose |
-|--------|---------|
-| `clipboard/` | Raw images captured with hash-based filenames; source of truth for re-processing |
-| `processed/` | Contains `_original.png` and `_processed.png` versions — always generated first |
-| `enhanced/` | One file per active preset, named `{hash}_enhanced_{preset_name}.png` (no subdirs) |
-| `.preset/` | JSON configuration files defining SD API payloads |
-
-#### Preset Subfolder Structure
-
-Enhanced images are saved directly in the `enhanced/` folder — **not** in preset-specific subfolders.
-
-```
-OUTPUT_DIR/enhanced/
-├── abc123..._enhanced_high_quality.png
-└── def456..._enhanced_high_quality.png
-├── abc123..._enhanced_anime_style.png
-└── xyz789..._enhanced_anime_style.png
-```
-
-**File Naming Pattern:** `{hash}_enhanced_{preset_name}.png`  
-- Hash identifies the original image  
-- Each active preset creates its own output file  
-- All files live in `enhanced/`, flat structure  
-
-#### Preset Configuration Files
-
-Loaded from `OUTPUT_DIR/.preset/`. Must be valid JSON with this structure:
-
-```json
-{
-    "name": "preset_name",
-    "payload_template": {
-        "prompt": "description of desired output",
-        "negative_prompt": "what to avoid",
-        "steps": 50,
-        "cfg_scale": 7.5,
-        "sampler_name": "DPM++ 2M Karras"
-    }
-}
-```
-
-**Dynamic Reloading:** 
-- Presets can be updated at runtime (no restart needed).
-- Configurations can be updated at runtime (no restart needed).
 
 ---
 
@@ -193,24 +177,40 @@ Example: "d41d8cd98f00b204e9800998ecf8427e"
 | **Queue** | Buffer jobs in a single ordered queue |
 | **Orchestrate** | Route jobs based on `status` field (e.g., `"pending_resize"`, `"ready_for_sd"`) |
 | **Process** | Resize image if needed; update status and enqueue for next step |
-| **Enhance (optional)** | Call SD API, generate enhanced versions per preset |
-
-> ✅ No monolithic orchestrator logic — just lightweight routing by job state.
-
-### Processing Modes
-
-| Mode | Trigger | Description |
-|------|---------|-------------|
-| **Clipboard Monitoring** | Continuous polling | Auto-process clipboard images as they arrive (with dedup) |
-| **Missing Enhancement Scan** | Periodic scan (`CHECK_MISSING_ENHANCED=true`) | Finds images missing enhanced outputs; re-runs full pipeline |
+| **Enhance (optional)** | Call SD API/plugin, generate enhanced versions per preset |
 
 ---
 
-## Primary Use Cases
+## Folder Structure
 
-### Use Case 1: Clipboard Monitoring (Continuous Mode)
+All output is stored within the `OUTPUT_DIR` directory (default: `clipboard_images/`).
 
-**Description:** Default mode — monitors clipboard for new images and processes them through the updated pipeline.
+```
+OUTPUT_DIR/
+├── .preset/            # SD preset configurations (JSON files)
+│   ├── high_quality.json
+│   ├── anime_style.json
+│   └── ...             # One JSON file per preset
+├── clipboard/          # Raw images captured from clipboard
+│   └── {hash}.png      # Input source (new images)
+├── processed/          # After resize processing
+│   ├── {hash}_original.png    # Original image (if enabled)
+│   └── {hash}_processed.png   # Resized/processed image
+└── enhanced/           # After SD enhancement
+    └── {hash}_enhanced_{preset_name}.png
+```
+
+> All jobs flow linearly:  
+> *Ingest* → *Queue* → *Route by status* → *Workers* → *Output*.  
+> Deduplication happens before queuing.
+
+---
+
+## External API Mode Use Cases
+
+### UC-A1: Clipboard Monitoring (Continuous Mode)
+
+**Description:** Default mode — monitors clipboard for new images and processes them through the updated pipeline via HTTP API calls.
 
 **Workflow:**
 
@@ -221,7 +221,7 @@ Example: "d41d8cd98f00b204e9800998ecf8427e"
 4. Orchestrator routes job to ResizerWorker
 5. Image resized → updated to status="ready_for_sd", enqueued again
 6. Orchestrator routes to SDWorker (if enabled)
-7. Enhanced version(s) saved per active preset
+7. Enhanced version(s) saved per active preset via HTTP API calls
 8. Final result reported to consumer
 ```
 
@@ -232,6 +232,11 @@ Example: "d41d8cd98f00b204e9800998ecf8427e"
 - Deduplication is hash-based and happens *before* queuing
 - Saves raw image in `clipboard/` folder
 
+---
+
+### UC-A2: Batch File Input Processing
+
+**Description:** Process multiple images from files via API.
 
 **Workflow:**
 
@@ -241,7 +246,7 @@ Example: "d41d8cd98f00b204e9800998ecf8427e"
 3. Spawn worker threads (max = `MAX_CONCURRENT_JOBS`)
 4. Each worker:
    - Acquires job from queue
-   - Processes through pipeline (resize → optional SD)
+   - Processes through pipeline (resize → optional SD via API)
    - Updates status & enqueues next step as needed
 5. Track per-job result; aggregate success/failure counts
 ```
@@ -253,14 +258,11 @@ Example: "d41d8cd98f00b204e9800998ecf8427e"
 - Critical errors abort all pending work  
 - Failed jobs go to **Dead Letter Queue (DLQ)** for manual review
 
-### Use Case 4: Re-processing Missing Enhanced Files
+---
 
-**Description:** Scan `clipboard/` for images missing any enhanced output; re-run full pipeline.
+### UC-A3: Re-processing Missing Enhanced Files
 
-**When Used:**
-- After SD API comes back online
-- After interrupted runs
-- When presets change (new or updated `.preset/*.json` files)
+**Description:** Scan `clipboard/` for images missing any enhanced output; re-run full pipeline via API.
 
 **Activation:**
 
@@ -275,56 +277,94 @@ CHECK_MISSING_ENHANCED=true
 2. For each image, check if `{hash}_enhanced_{preset_name}.png` exists in `enhanced/`
    — across *all* configured presets
 3. If any preset is missing → enqueue job with status="pending_resize"
-4. Full pipeline runs: resize → SD (per preset) → final output
+4. Full pipeline runs: resize → SD API call(s) per preset → final output
 ```
 
-**Important:**  
-- Re-processing is *not* recursive — it starts at `"pending_resize"` and proceeds linearly  
-- No feedback loop from `enhanced/` back to input  
-- Jobs are deduplicated on hash, even if re-enqueued
+---
 
-### Use Case 5: Preset-Based Enhancement
+## Native Plugin Mode Use Cases
 
-**Description:** Generate multiple enhanced variations using different SD presets.
+### UC-P1: Clipboard Monitoring (Native Plugin)
 
-**Configuration:**
-
-- Load presets from `.preset/` folder (JSON files)  
-- Active presets defined by `SD_PRESET_NAMES=ALL` or comma-separated list  
+**Description:** Monitor clipboard for new images and process them via SD's internal pipeline.
 
 **Workflow:**
 
 ```
-1. For each active preset:
-   a. Build payload from preset's template
-   b. Send resized image to SD API via img2img endpoint
-   c. Decode result → save as {hash}_enhanced_{preset_name}.png in enhanced/
-2. Return list of all generated paths (one per successful preset)
+1. User copies image to clipboard
+2. JS hook detects paste → sends base64 to Python backend
+3. Dedup check: if seen, skip; else save as clipboard/{hash}.png
+4. If img2img context active:
+   • Pass resized PIL Image as init_image → enhancement applied inline
+5. Else:
+   • Clone model state, inject preset config → generate → save enhanced/
+```
+
+**Integration Method:** `before_component()` hook to inject hidden clipboard listener
+
+---
+
+### UC-P2: Batch Enhancement from Folder (Plugin)
+
+**Description:** Scan clipboard images and enhance missing outputs within SD.
+
+**Activation:** Extend "Run" button with "Enhance missing files" option
+
+**Workflow:**
+
+```
+1. User clicks enhanced run option
+2. Plugin scans clipboard/ for images
+3. For each image, check if {hash}_enhanced_{preset}.png exists
+4. If any preset missing → enqueue with status="pending_resize"
+5. Full pipeline runs via SD's img2img: resize → enhancement per preset
+```
+
+---
+
+### UC-P3: Preset-Based Enhancement (Plugin Mode)
+
+**Description:** Generate multiple enhanced variations using plugin-configured presets.
+
+**Configuration:** Load presets from `.preset/` folder (JSON files) inside extension directory
+
+**Workflow:**
+
+```python
+# Inside SD's processing context:
+for preset in active_presets:
+    # Build payload from preset template
+    img2img_payload = preset.payload_template.copy()
+    img2img_payload['init_image'] = resized_pil_image  # PIL, no base64
+    
+    # Call SD's internal img2img (not HTTP)
+    result_image = process_images(img2img_payload)
+    
+    # Save to enhanced/{hash}_enhanced_{preset_name}.png
+    images.save_image(result_image, ...)
 ```
 
 **Constraints:**
+- One output file per active preset in `enhanced/` folder
+- Filename pattern: `{hash}_enhanced_{preset_name}.png`
+- No subdirectories—flat structure
 
-- One output file *per active preset*, no subdirectories  
-- Filename includes preset name directly  
-- Preset names are sanitized for safe filesystem use  
+---
 
-### Dynamic Preset Reloading (Hot Reload)
+### UC-P4: Dynamic Preset Reloading (Hot Reload)
 
-Presets can be updated at runtime without restart.
+**Description:** Update presets at runtime without restart.
 
 **How It Works:**
-1. File watcher monitors `.preset/*.json`
-2. On change, reloads preset payloads
+1. File watcher monitors `.preset/*.json` using `watchdog>=2.0.0`
+2. On change, reload preset payloads from disk
 3. Next image processed uses new configuration
-
-**Requirements:**  
-- `watchdog>=2.0.0` for real-time detection (fallback to polling if unavailable)
 
 ---
 
 ## Configuration Constraints
 
-### Environment Variables
+### Environment Variables (External API Mode)
 
 | Variable | Type | Default | Description |
 |---------|------|---------|-------------|
@@ -337,7 +377,7 @@ Presets can be updated at runtime without restart.
 | `JOB_TIMEOUT_SECONDS` | float | `600.0` | Timeout per job |
 | `DISABLE_PROCESSED_STORAGE` | boolean | `false` | Skip saving processed/original files |
 
-### Stable Diffusion Configuration
+### Stable Diffusion Configuration (External API Mode)
 
 | Variable | Type | Default | Description |
 |---------|------|---------|-------------|
@@ -345,6 +385,34 @@ Presets can be updated at runtime without restart.
 | `SD_CONNECT_TIMEOUT` | float | `360.0` | Connection timeout |
 | `SD_REQUEST_TIMEOUT` | float | `600.0` | Request timeout for long generations |
 | `SD_PRESET_NAMES` | string | `"high_quality"` | Preset names or `"ALL"` |
+
+### Plugin-Specific Configuration (via SD Settings Tab)
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `copypaste_output_dir` | string | `clipboard_images/` | Base directory for outputs (relative to SD root) |
+| `copypaste_poll_interval` | float | `1.0` | Seconds between clipboard checks |
+| `copypaste_check_missing` | boolean | `false` | Enable scanning for missing enhancements |
+| `copypaste_check_interval` | float | `60.0` | Seconds between scans |
+
+### Preset JSON Structure
+
+```json
+{
+    "name": "preset_name",
+    "payload_template": {
+        "prompt": "description of desired output",
+        "negative_prompt": "what to avoid",
+        "steps": 50,
+        "cfg_scale": 7.5,
+        "sampler_name": "DPM++ 2M Karras"
+    }
+}
+```
+
+**Required fields in `payload_template`:**
+- `prompt`, `negative_prompt`
+- `steps`, `cfg_scale`, `sampler_name`
 
 ---
 
@@ -359,8 +427,6 @@ Presets can be updated at runtime without restart.
 | Processed | `{hash}_processed.png` | `..._processed.png` |
 | Enhanced | `{hash}_enhanced_{preset_name}.png` | `..._enhanced_high_quality.png` |
 
-> ✅ All enhanced images reside in `enhanced/`, no subfolders.
-
 ### Deduplication Rules
 
 **Two images are duplicates if:**
@@ -371,40 +437,6 @@ Presets can be updated at runtime without restart.
 - Skipped immediately (no enqueue, no output)
 - Log at DEBUG level
 - No job created
-
-### Processing Flow Rules
-
-```
-Input Sources
-   ▼
-[Ingest] → compute hash → [Dedup Store?]
-                  │ yes
-                  └───▶ Skip (log debug)
-                  │
-               no ▼
-            [Enqueue to Input Queue with status="pending_resize"]
-
-Orchestrator
-   ▼
-Read job from queue
-   ├─ status = "pending_resize" → ResizerWorker
-   │     ↓
-   │  Resize → update status="ready_for_sd" → enqueue again
-   │
-   └─ status = "ready_for_sd" → SDWorker (if enabled)
-         ↓
-      SD API call(s) → save to enhanced/ → update status="done"
-```
-
-> ✅ No loops — every job transitions forward or fails to DLQ.
-
-### Timeout Rules
-
-| Operation | Default Timeout |
-|----------|-----------------|
-| SD API Connection | 360.0s |
-| SD API Request | 600.0s (10 min) |
-| Image Processing Job | 600.0s per job |
 
 ---
 
@@ -436,82 +468,7 @@ Behavior:
 - Cancel all pending jobs immediately  
 - Raise fatal exception  
 - Log full stack trace  
-- In-progress jobs given grace period to finish  
-
-### Specific Error Scenarios
-
-| Scenario | Type | Recovery Action |
-|---------|------|-----------------|
-| Clipboard empty | Non-critical (INFO) | Continue polling |
-| Duplicate hash detected | Non-critical (DEBUG) | Skip job |
-| SD timeout per preset | Non-critical | Log error, continue with other presets |
-| All preset outputs exist | Non-critical (SKIP log) | Return existing path |
-| Invalid preset JSON | Critical | Abort |
-
-### Dead Letter Queue (DLQ)
-
-- Jobs that fail *persistently* after max retries → moved to DLQ
-- Manual inspection and possible re-ingestion allowed  
-- DLQ files include: original job record + last error message
 
 ---
 
----
-
-## Appendix B: Configuration Examples
-
-### Minimal `.env` (Clipboard Only)
-
-```bash
-OUTPUT_DIR=clipboard_images
-CLIPBOARD_POLL_INTERVAL=1.0
-IMAGE_FORMAT=PNG
-```
-
-### Full-Featured `.env`
-
-```bash
-# Output configuration
-OUTPUT_DIR=clipboard_images
-IMAGE_FORMAT=PNG
-
-# Clipboard monitoring
-CLIPBOARD_POLL_INTERVAL=0.5
-CHECK_MISSING_ENHANCED=true
-CHECK_INTERVAL=60.0
-
-# Async processing limits
-MAX_CONCURRENT_JOBS=5
-JOB_TIMEOUT_SECONDS=600
-
-# Stable Diffusion (optional)
-SD_API_BASE_URL=http://127.0.0.1:7860
-SD_CONNECT_TIMEOUT=360.0
-SD_REQUEST_TIMEOUT=600.0
-SD_PRESET_NAMES=ALL
-```
-
-### Preset Files Format
-
-Each preset in `.preset/` must be valid JSON:
-
-```json
-{
-    "name": "preset_name",
-    "payload_template": {
-        "prompt": "...",
-        "negative_prompt": "...",
-        "steps": 50,
-        "cfg_scale": 7.5,
-        "sampler_name": "..."
-    }
-}
-```
-
-**Required fields in `payload_template`:**
-- `prompt`, `negative_prompt`
-- `steps`, `cfg_scale`, `sampler_name`
-
----
-
-_This document provides comprehensive use case coverage for the updated copypaste2stablediffusion system._
+_This document provides comprehensive use case coverage for both copypaste2stablediffusion integration modes._
